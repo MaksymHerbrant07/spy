@@ -29,6 +29,8 @@ cp .env.example .env
 5. Додайте свій токен бота в файл `.env`:
 ```
 BOT_TOKEN=ваш_токен_від_BotFather
+GEMINI_API_KEY=токен_від_Gemini
+
 ```
 
 6. Запустіть бота:

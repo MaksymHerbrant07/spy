@@ -1,10 +1,11 @@
+
 import asyncio
+import os
 import random
 import logging
-import os
-from dotenv import load_dotenv
 
-from aiogram import Bot, Dispatcher, types, F
+import google.generativeai as genai
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.types import InlineKeyboardButton, CallbackQuery, Message
@@ -12,14 +13,15 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 
 # --- КОНФІГУРАЦІЯ ---
-# Завантажуємо змінні оточення з .env файлу (якщо він існує)
-load_dotenv()
 
-# Отримуємо токен з змінних оточення
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+# Токен бота береться зі змінної середовища BOT_TOKEN
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
 
-if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN не знайдено! Створіть .env файл або встановіть змінну оточення BOT_TOKEN")
+# Ключ Gemini API береться зі змінної середовища GEMINI_API_KEY
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+gemini_model = genai.GenerativeModel("gemini-2.5-flash") if GEMINI_API_KEY else None
 
 # Налаштування логування
 logging.basicConfig(level=logging.INFO)
@@ -31,6 +33,7 @@ dp = Dispatcher()
 # --- СТАНИ (FSM) ---
 class GameState(StatesGroup):
     waiting_for_room_code = State()  # Стан, коли бот чекає код від юзера
+    waiting_for_custom_topic = State()  # Стан, коли бот чекає тему для Gemini
 
 # --- БАЗА ДАНИХ (В пам'яті) ---
 games = {}
@@ -73,6 +76,18 @@ WORDS_DB = {
             "Кросворди", "Судоку", "Настолки", "Стріми", "Косплей", "Театр", "Астрономія", "Скелелазіння", 
             "Каякінг", "Серфінг", "Бокс"
         ]
+    },
+    "movies": {
+        "easy": [
+            "Шрек", "Мадагаскар", "Рататуй", "Тачки", "Коко", "Ваяна", "Зоотрополіс", "ДумкамиНавиворіт",
+    "Суперсімейка", "ВОЛЛІ", "Немо", "ІсторіяІграшок", "МонстриКорпорація", "КунгфуПанда",
+    "ЯкПриборкатиДракона", "ЛьодовиковийПеріод", "Міньйони", "ГидкеЯ", "МонстриНаКаніскулах",
+    "КорольЛев", "КрижанеСерце", "Аладдін", "Русалонька", "Рапунцель",
+    "ТомІДжеррі", "СкубіДу", "ГубкаБоб", "Сімпсони", "Покемони"
+        ],
+        "hard": [
+            "Бокс"
+        ]
     }
 }
 
@@ -89,6 +104,8 @@ def lobby_kb(room_id, is_admin):
     if is_admin:
         builder.row(InlineKeyboardButton(text="💼 Професії", callback_data=f"sel_cat:professions:{room_id}"))
         builder.row(InlineKeyboardButton(text="🎨 Хобі", callback_data=f"sel_cat:hobbies:{room_id}"))
+        builder.row(InlineKeyboardButton(text="Персонажі", callback_data=f"sel_cat:movies:{room_id}"))
+        builder.row(InlineKeyboardButton(text="🎯 Своя тема (Gemini)", callback_data=f"custom_topic:{room_id}"))
         builder.row(InlineKeyboardButton(text="💥 Розпустити", callback_data=f"delete_room:{room_id}"))
     else:
         builder.row(InlineKeyboardButton(text="🚪 Вийти", callback_data=f"leave_room:{room_id}"))
@@ -111,6 +128,24 @@ def post_game_kb(room_id, topic_display=""):
     # Кнопка видалення
     builder.row(InlineKeyboardButton(text="❌ Завершити гру", callback_data=f"delete_room:{room_id}"))
     return builder.as_markup()
+
+# --- ГЕНЕРАЦІЯ СЛОВА ЧЕРЕЗ GEMINI ---
+async def generate_word_gemini(topic: str, used_words: list[str]) -> str:
+    if not gemini_model:
+        raise RuntimeError("GEMINI_API_KEY не налаштовано")
+
+    exclude = f"\nНе повторюй ці слова: {', '.join(used_words)}." if used_words else ""
+    prompt = (
+        f"Ти генеруєш слово для гри 'Шпигун' на тему: \"{topic}\".\n"
+        "Дай одне конкретне слово або коротке словосполучення (іменник), яке точно "
+        "відповідає темі та зрозуміле гравцям.\n"
+        f"{exclude}\n"
+        "Відповідай лише самим словом, без пояснень, лапок чи розділових знаків."
+    )
+
+    response = await asyncio.to_thread(gemini_model.generate_content, prompt)
+    word = response.text.strip().strip('.').strip('"')
+    return word
 
 # --- ДОПОМІЖНА ФУНКЦІЯ ВХОДУ ---
 async def join_logic(message: Message, room_id: str):
@@ -177,7 +212,6 @@ async def process_code(message: Message, state: FSMContext):
     await join_logic(message, room_id)
 
 # --- ЛОГІКА КІМНАТ ---
-
 @dp.callback_query(F.data == "create_room")
 async def create_room(callback: CallbackQuery):
     room_id = str(random.randint(1000, 9999))
@@ -252,6 +286,49 @@ async def start_game(callback: CallbackQuery):
     await run_game_logic(room_id, word, topic_display)
     await callback.answer()
 
+@dp.callback_query(F.data.startswith("custom_topic:"))
+async def ask_custom_topic(callback: CallbackQuery, state: FSMContext):
+    room_id = callback.data.split(":")[1]
+
+    if not gemini_model:
+        await callback.answer(
+            "Gemini API не налаштовано (немає GEMINI_API_KEY).",
+            show_alert=True
+        )
+        return
+
+    await state.set_state(GameState.waiting_for_custom_topic)
+    await state.update_data(room_id=room_id)
+    await callback.message.answer("✍️ Введи тему, і Gemini придумає слово:")
+    await callback.answer()
+
+@dp.message(GameState.waiting_for_custom_topic)
+async def process_custom_topic(message: Message, state: FSMContext):
+    data = await state.get_data()
+    room_id = data.get("room_id")
+    await state.clear()
+
+    game = games.get(room_id)
+    if not game:
+        await message.answer("❌ Кімнату не знайдено.")
+        return
+
+    topic = message.text.strip()
+    wait_msg = await message.answer("🤖 Gemini придумує слово...")
+
+    try:
+        word = await generate_word_gemini(topic, [])
+    except Exception as e:
+        await wait_msg.edit_text(f"❌ Помилка Gemini: {e}")
+        return
+
+    game['last_category'] = "custom"
+    game['custom_topic'] = topic
+    game['used_words'] = [word]
+
+    await wait_msg.delete()
+    await run_game_logic(room_id, word, topic)
+
 @dp.callback_query(F.data.startswith("restart_same:"))
 async def restart_same(callback: CallbackQuery):
     room_id = callback.data.split(":")[1]
@@ -259,22 +336,37 @@ async def restart_same(callback: CallbackQuery):
     
     if not game or not game['last_category']:
         return await callback.answer("Помилка даних.", show_alert=True)
-        
+
     cat = game['last_category']
+
+    if cat == "custom":
+        topic = game['custom_topic']
+        wait_msg = await callback.message.answer("🤖 Gemini придумує слово...")
+        try:
+            word = await generate_word_gemini(topic, game['used_words'])
+        except Exception as e:
+            await wait_msg.edit_text(f"❌ Помилка Gemini: {e}")
+            return await callback.answer()
+
+        game['used_words'].append(word)
+        await wait_msg.delete()
+        await run_game_logic(room_id, word, topic)
+        return await callback.answer()
+
     diff = game['last_difficulty']
     used = game['used_words']
-    
+
     all_words = WORDS_DB[cat][diff]
     available = [w for w in all_words if w not in used]
-    
+
     if not available:
         available = all_words
         game['used_words'] = []
         await callback.answer("Слова пішли по колу!", show_alert=True)
-        
+
     word = random.choice(available)
     game['used_words'].append(word)
-    
+
     await callback.message.answer("🔄 <b>Новий раунд!</b>", parse_mode="HTML")
     await run_game_logic(room_id, word, f"{cat}/{diff}")
     await callback.answer()
@@ -284,18 +376,18 @@ async def run_game_logic(room_id, word, topic_display):
     game = games[room_id]
     players = list(game['players'].keys())
     
-    # ⚠️ ДЛЯ ТЕСТІВ: зміни 1 на 3
+    # Перевірка на кількість гравців (стоїть < 1 для тесту)
     if len(players) < 1: 
         await bot.send_message(game['admin_id'], "⚠️ Мало гравців!")
-        return
-
+        return 
+    
     spy = random.choice(players)
     
     # Розсилка ролей
     for pid in players:
         try:
             if pid == spy:
-                await bot.send_message(pid, "🕵️ <b>ТИ ШПИГУН!</b>\nВгадай тему.", parse_mode="HTML")
+                await bot.send_message(pid, f"Тема: {topic_display}\n Слово: <tg-spoiler>🕵️ТИ ШПИГУН!</tg-spoiler>\nВгадай слово.", parse_mode="HTML")
             else:
                 # tg-spoiler ховає слово за "шумом", треба натиснути, щоб побачити
                 await bot.send_message(pid, f"📍 Тема: {topic_display}\nСлово: <tg-spoiler>{word}</tg-spoiler>", parse_mode="HTML")
